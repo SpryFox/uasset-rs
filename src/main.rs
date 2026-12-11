@@ -13,11 +13,12 @@ use std::collections::{BTreeMap, HashMap};
 use structopt::StructOpt;
 use structopt_flags::LogLevel;
 use tempfile::TempDir;
-use uasset::{AssetHeader, ObjectExport, ObjectReference};
+use uasset::{AssetHeader, ObjectExport, ObjectReference, ObjectVersionUE5};
 use walkdir::WalkDir;
 use uasset::enums::ObjectFlags;
 
 mod fproperty;
+mod tagged;
 
 const UASSET_EXTENSIONS: [&str; 2] = ["uasset", "umap"];
 
@@ -125,6 +126,12 @@ enum Command {
     ListObjectTypes {
         /// Assets to list object types for, directories will be recursively searched for assets
         assets_or_directories: Vec<PathBuf>,
+        /// Also report asset user data: for a StaticMesh, the class and own properties of each
+        /// entry in its AssetUserData array; for a Blueprint that subclasses a user data class,
+        /// its parent class and its class default object's properties. Each value becomes an
+        /// object (`{"type": ..., ...}`) instead of a bare type string.
+        #[structopt(long)]
+        with_grid_data: bool,
     },
     /// Dump some information about the thumbnails for the listed assets
     DumpThumbnailInfo {
@@ -136,6 +143,60 @@ enum Command {
         /// Blueprint assets to inspect, directories will be recursively searched for assets
         assets_or_directories: Vec<PathBuf>,
     },
+    /// Show every export with its class, outer and decoded tagged properties (debugging aid)
+    DumpProperties {
+        /// Assets to dump, directories will be recursively searched for assets
+        assets_or_directories: Vec<PathBuf>,
+    },
+}
+
+/// One `list-object-types --with-grid-data` entry.
+#[derive(Serialize, Default)]
+struct AssetFacts {
+    #[serde(rename = "type")]
+    asset_type: Option<String>,
+    /// StaticMesh only: its AssetUserData array, in array order.
+    #[serde(rename = "userData", skip_serializing_if = "Option::is_none")]
+    user_data: Option<Vec<UserDataInstance>>,
+    /// Blueprint that subclasses a user data class only: the class its generated class derives from.
+    #[serde(rename = "blueprintParent", skip_serializing_if = "Option::is_none")]
+    blueprint_parent: Option<ClassRef>,
+    /// Same Blueprint: the properties its class default object sets (its delta from the parent's defaults).
+    #[serde(rename = "blueprintDefaults", skip_serializing_if = "Option::is_none")]
+    blueprint_defaults: Option<BTreeMap<String, tagged::PropertyValue>>,
+    /// Set when the user data could not be read; the other user data fields are then unreliable.
+    #[serde(rename = "gridError", skip_serializing_if = "Option::is_none")]
+    grid_error: Option<String>,
+}
+
+#[derive(Serialize)]
+struct ClassRef {
+    class: String,
+    package: String,
+}
+
+#[derive(Serialize)]
+struct UserDataInstance {
+    class: String,
+    package: String,
+    /// The properties this instance sets itself (its delta from its class defaults).
+    properties: BTreeMap<String, tagged::PropertyValue>,
+}
+
+#[derive(Serialize)]
+struct ExportDump {
+    index: usize,
+    name: String,
+    class: Option<String>,
+    class_package: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    superclass: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    superclass_package: Option<String>,
+    outer: i32,
+    properties: Option<Vec<tagged::Property>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -483,19 +544,22 @@ fn main() -> Result<()> {
         }
         Command::ListObjectTypes {
             assets_or_directories,
+            with_grid_data,
         } => {
             let checked_flags = ObjectFlags::Standalone as u32 | ObjectFlags::Public as u32 | ObjectFlags::Transient as u32 | ObjectFlags::ClassDefaultObject as u32;
             let expected_flags = ObjectFlags::Standalone as u32 | ObjectFlags::Public as u32;
             let asset_paths = recursively_walk_uassets(assets_or_directories);
             let mut asset_types = HashMap::new();
+            let mut asset_facts = HashMap::new();
             for asset_path in asset_paths {
-                try_parse_or_log(&asset_path, |header| {
+                try_parse_or_log(&asset_path, |mut header| {
                     let expected_object_name_start_index = header.package_name.rfind('/').map(|i| i + 1).unwrap_or_default();
                     let expected_object_name = header.package_name[expected_object_name_start_index..].to_string();
                     let expected_object_name_index = header.find_name(&expected_object_name);
 
-                    let asset_object = header.exports.iter().find(|export| Some(export.object_name) == expected_object_name_index && export.is_asset && export.object_flags & checked_flags == expected_flags);
-                    let asset_type = asset_object.and_then(|asset_object| {
+                    let asset_object_index = header.exports.iter().position(|export| Some(export.object_name) == expected_object_name_index && export.is_asset && export.object_flags & checked_flags == expected_flags);
+                    let asset_type = asset_object_index.and_then(|asset_object_index| {
+                        let asset_object = &header.exports[asset_object_index];
                         let class_name = match asset_object.class() {
                             ObjectReference::Export { export_index } => header.exports.get(export_index).map(|e| e.object_name),
                             ObjectReference::Import { import_index } => header.imports.get(import_index).map(|e| e.object_name),
@@ -505,10 +569,26 @@ fn main() -> Result<()> {
                         class_name.and_then(|name| header.resolve_name(&name).map(|s| s.to_string()).ok())
                     });
 
-                    asset_types.insert(asset_path.display().to_string(), asset_type);
+                    if with_grid_data {
+                        let mut facts = AssetFacts { asset_type: asset_type.clone(), ..Default::default() };
+                        if let Some(asset_object_index) = asset_object_index {
+                            match asset_type.as_deref() {
+                                Some("StaticMesh") => read_mesh_user_data(&mut header, asset_object_index, &mut facts),
+                                Some("Blueprint") => read_user_data_blueprint(&mut header, &mut facts),
+                                _ => {}
+                            }
+                        }
+                        asset_facts.insert(asset_path.display().to_string(), facts);
+                    } else {
+                        asset_types.insert(asset_path.display().to_string(), asset_type);
+                    }
                 });
             }
-            println!("{json}", json = serde_json::to_string(&asset_types)?);
+            if with_grid_data {
+                println!("{json}", json = serde_json::to_string(&asset_facts)?);
+            } else {
+                println!("{json}", json = serde_json::to_string(&asset_types)?);
+            }
         }
         Command::DumpThumbnailInfo {
             assets_or_directories,
@@ -541,6 +621,45 @@ fn main() -> Result<()> {
                     println!();
                 });
             }
+        }
+        Command::DumpProperties {
+            assets_or_directories,
+        } => {
+            let asset_paths = recursively_walk_uassets(assets_or_directories);
+            let mut results: BTreeMap<String, Vec<ExportDump>> = BTreeMap::new();
+            for asset_path in asset_paths {
+                let Ok(mut header) = try_parse(&asset_path) else {
+                    error!("failed to parse {}", asset_path.display());
+                    continue;
+                };
+                let layout = tag_layout(&header);
+                let mut dumps = Vec::new();
+                for index in 0..header.exports.len() {
+                    let export = &header.exports[index];
+                    let name = header.resolve_name(&export.object_name).map(|s| s.to_string()).unwrap_or_default();
+                    let (class, class_package) = resolve_class(&header, &export.class());
+                    let (superclass, superclass_package) = resolve_class(&header, &export.superclass());
+                    let outer = package_index_of(&export.outer());
+                    let (properties, error) =
+                        match tagged::read_export_properties(&mut header.archive, &header.names, &header.exports[index], layout) {
+                            Ok(properties) => (Some(properties), None),
+                            Err(error) => (None, Some(error)),
+                        };
+                    dumps.push(ExportDump {
+                        index,
+                        name,
+                        class,
+                        class_package,
+                        superclass,
+                        superclass_package,
+                        outer,
+                        properties,
+                        error,
+                    });
+                }
+                results.insert(asset_path.display().to_string(), dumps);
+            }
+            println!("{json}", json = serde_json::to_string_pretty(&results)?);
         }
         Command::ListBlueprintComponents {
             assets_or_directories,
@@ -776,5 +895,148 @@ fn find_parent_blueprint<R>(header: &AssetHeader<R>) -> Option<String> {
             }
         }
         _ => None,
+    }
+}
+
+/// Top-level properties by name. A fixed-array property keeps only element 0, which is all the
+/// user data classes use.
+fn property_map(properties: Vec<tagged::Property>) -> BTreeMap<String, tagged::PropertyValue> {
+    properties
+        .into_iter()
+        .filter(|property| property.array_index == 0)
+        .map(|property| (property.name, property.value))
+        .collect()
+}
+
+/// Fills `facts.user_data` with each entry of the mesh's AssetUserData array.
+fn read_mesh_user_data<R: std::io::Read + std::io::Seek>(
+    header: &mut AssetHeader<R>,
+    mesh_export_index: usize,
+    facts: &mut AssetFacts,
+) {
+    // A mesh with no user data has no name containing "UserData"; skip it without reading any export.
+    if !header.names.iter().any(|name| name.contains("UserData")) {
+        return;
+    }
+    let layout = tag_layout(header);
+    let mesh_properties =
+        match tagged::read_export_properties(&mut header.archive, &header.names, &header.exports[mesh_export_index], layout) {
+            Ok(properties) => properties,
+            Err(error) => {
+                facts.grid_error = Some(format!("mesh properties: {}", error));
+                return;
+            }
+        };
+
+    let Some(tagged::PropertyValue::Array(entries)) = mesh_properties
+        .into_iter()
+        .find(|property| property.name == "AssetUserData")
+        .map(|property| property.value)
+    else {
+        return;
+    };
+
+    let mut instances = Vec::new();
+    for entry in entries {
+        let tagged::PropertyValue::Object(object) = entry else {
+            continue;
+        };
+        // A user data object is a subobject of the mesh, so it is an export of this package.
+        if object.package_index <= 0 {
+            continue;
+        }
+        let export_index = (object.package_index - 1) as usize;
+        let Some(export) = header.exports.get(export_index) else {
+            facts.grid_error = Some(format!("AssetUserData names missing export {}", export_index));
+            return;
+        };
+        let (Some(class), Some(package)) = resolve_class(header, &export.class()) else {
+            continue;
+        };
+        match tagged::read_export_properties(&mut header.archive, &header.names, &header.exports[export_index], layout) {
+            Ok(properties) => instances.push(UserDataInstance { class, package, properties: property_map(properties) }),
+            Err(error) => {
+                facts.grid_error = Some(format!("{}: {}", class, error));
+                return;
+            }
+        }
+    }
+    facts.user_data = Some(instances);
+}
+
+/// For a Blueprint whose generated class derives from a user data class, fills the parent class
+/// and the class default object's properties. Any other Blueprint is left untouched, so actor
+/// Blueprints cost nothing beyond the header parse.
+fn read_user_data_blueprint<R: std::io::Read + std::io::Seek>(header: &mut AssetHeader<R>, facts: &mut AssetFacts) {
+    let Some(generated_class_index) = header.exports.iter().position(|export| {
+        matches!(resolve_class(header, &export.class()).0.as_deref(), Some("BlueprintGeneratedClass"))
+    }) else {
+        return;
+    };
+
+    let (Some(parent_class), Some(parent_package)) =
+        resolve_class(header, &header.exports[generated_class_index].superclass())
+    else {
+        return;
+    };
+    if !parent_class.contains("UserData") {
+        return;
+    }
+
+    let layout = tag_layout(header);
+    let generated_class_reference = generated_class_index as i32 + 1;
+    let Some(cdo_index) = header.exports.iter().position(|export| {
+        package_index_of(&export.class()) == generated_class_reference
+            && export.object_flags & ObjectFlags::ClassDefaultObject as u32 != 0
+    }) else {
+        facts.grid_error = Some("Blueprint has no class default object".to_string());
+        return;
+    };
+
+    match tagged::read_export_properties(&mut header.archive, &header.names, &header.exports[cdo_index], layout) {
+        Ok(properties) => {
+            facts.blueprint_parent = Some(ClassRef { class: parent_class, package: parent_package });
+            facts.blueprint_defaults = Some(property_map(properties));
+        }
+        Err(error) => facts.grid_error = Some(format!("class default object: {}", error)),
+    }
+}
+
+/// The tagged property layout this asset was saved with. A UE4 asset (no UE5 version) has the
+/// oldest layout.
+fn tag_layout<R>(header: &AssetHeader<R>) -> tagged::TagLayout {
+    let at_least = |minimum: ObjectVersionUE5| header.archive.file_version_ue5.is_some_and(|version| version >= minimum);
+    tagged::TagLayout {
+        complete_type_name: at_least(ObjectVersionUE5::PROPERTY_TAG_COMPLETE_TYPE_NAME),
+        extensions: at_least(ObjectVersionUE5::PROPERTY_TAG_EXTENSION_AND_OVERRIDABLE_SERIALIZATION),
+        script_offsets: at_least(ObjectVersionUE5::SCRIPT_SERIALIZATION_OFFSET),
+    }
+}
+
+/// The `FPackageIndex` encoding of an object reference: export + 1, -(import + 1), or 0.
+fn package_index_of(reference: &ObjectReference) -> i32 {
+    match *reference {
+        ObjectReference::None => 0,
+        ObjectReference::Export { export_index } => export_index as i32 + 1,
+        ObjectReference::Import { import_index } => -(import_index as i32) - 1,
+    }
+}
+
+/// Name and package of the class an object reference points at. An export class lives in this
+/// asset, so its package is the asset's own package name.
+fn resolve_class<R>(header: &AssetHeader<R>, reference: &ObjectReference) -> (Option<String>, Option<String>) {
+    match *reference {
+        ObjectReference::Import { import_index } => {
+            (import_name(header, import_index), resolve_import_package(header, import_index))
+        }
+        ObjectReference::Export { export_index } => {
+            let name = header
+                .exports
+                .get(export_index)
+                .and_then(|export| header.resolve_name(&export.object_name).ok())
+                .map(|s| s.to_string());
+            (name, Some(header.package_name.clone()))
+        }
+        ObjectReference::None => (None, None),
     }
 }
